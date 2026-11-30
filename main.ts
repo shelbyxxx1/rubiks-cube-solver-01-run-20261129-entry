@@ -1,5 +1,5 @@
-import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+const { mkdirSync, readdirSync, readFileSync, writeFileSync } = require('node:fs');
+const { join } = require('node:path');
 
 const FACES = 'URFDLB';
 const IDENTITY_CP = [0, 1, 2, 3, 4, 5, 6, 7];
@@ -279,10 +279,17 @@ function buildPrune(moveTable: Uint16Array, size: number, moveCount: number, tar
 function buildPhase2Tables() {
   const moveList = [0, 1, 2, 9, 10, 11, 4, 13, 7, 16];
   const cpMoves = new Uint16Array(40320 * 10);
+  const allCpMoves = new Uint16Array(40320 * 18);
   const udMoves = new Uint16Array(40320 * 10);
   const sliceMoves = new Uint8Array(24 * 10);
   for (let value = 0; value < 40320; value++) {
     const permutation = permutationUnrank(value, 8);
+    for (let move = 0; move < 18; move++) {
+      const effect = MOVES[move];
+      const next = new Array(8);
+      for (let position = 0; position < 8; position++) next[position] = permutation[effect.cp[position]];
+      allCpMoves[value * 18 + move] = permutationRank(next);
+    }
     for (let i = 0; i < 10; i++) {
       const effect = MOVES[moveList[i]];
       const next = new Array(8);
@@ -308,7 +315,7 @@ function buildPhase2Tables() {
       sliceMoves[value * 10 + i] = permutationRank(next);
     }
   }
-  return { moveList, cpMoves, udMoves, sliceMoves };
+  return { moveList, cpMoves, allCpMoves, udMoves, sliceMoves };
 }
 
 function buildCombinedPrune(firstMoves: Uint16Array, sliceMoves: Uint8Array, firstSize: number) {
@@ -336,11 +343,94 @@ function buildCombinedPrune(firstMoves: Uint16Array, sliceMoves: Uint8Array, fir
   return distance;
 }
 
+function buildPhase1Prune(firstMoves: Uint16Array, firstSize: number, secondMoves = phase1.sliceMoves, secondSize = 495, target = SLICE_SOLVED) {
+  const size = firstSize * secondSize;
+  const distance = new Int8Array(size);
+  distance.fill(-1);
+  const queue = new Int32Array(size);
+  let head = 0;
+  let tail = 0;
+  distance[target] = 0;
+  queue[tail++] = target;
+  while (head < tail) {
+    const current = queue[head++];
+    const firstOffset = (current / secondSize | 0) * 18;
+    const secondOffset = current % secondSize * 18;
+    const nextDistance = distance[current] + 1;
+    for (let move = 0; move < 18; move++) {
+      const next = firstMoves[firstOffset + move] * secondSize + secondMoves[secondOffset + move];
+      if (distance[next] < 0) {
+        distance[next] = nextDistance;
+        queue[tail++] = next;
+      }
+    }
+  }
+  return distance;
+}
+
+const PHASE1_HASH_BITS = 27;
+const PHASE1_HASH_DEPTH = 7;
+
+function phase1Hash(twist: number, flip: number, slice: number) {
+  const coordinate = (twist * 2048 + flip) * 495 + slice;
+  return Math.imul(coordinate ^ coordinate >>> 16, 0x9e3779b1) >>> (32 - PHASE1_HASH_BITS);
+}
+
+function buildPhase1HashPrune() {
+  const maximum = PHASE1_HASH_DEPTH;
+  const distance = new Uint8Array(1 << (PHASE1_HASH_BITS - 2));
+  distance.fill(255);
+  const seen = new Uint32Array(1 << 22);
+  let queue = new Uint32Array(1 << 21);
+  let head = 0;
+  let tail = 1;
+  queue[0] = SLICE_SOLVED;
+  const rootHash = phase1Hash(0, 0, SLICE_SOLVED);
+  distance[rootHash >>> 2] &= ~(3 << ((rootHash & 3) * 2));
+  const rootIndex = Math.imul(SLICE_SOLVED, 0x9e3779b1) >>> 0 & (seen.length - 1);
+  seen[rootIndex] = SLICE_SOLVED + 1;
+  for (let depth = 1; depth <= maximum; depth++) {
+    const end = tail;
+    while (head < end) {
+      const current = queue[head++];
+      const twistOffset = (current / (2048 * 495) | 0) * 18;
+      const flipOffset = (current / 495 | 0) % 2048 * 18;
+      const sliceOffset = current % 495 * 18;
+      for (let move = 0; move < 18; move++) {
+        const next = (phase1.twistMoves[twistOffset + move] * 2048 + phase1.flipMoves[flipOffset + move]) * 495 + phase1.sliceMoves[sliceOffset + move];
+        const hash = Math.imul(next ^ next >>> 16, 0x9e3779b1) >>> 0;
+        const index = hash >>> (32 - PHASE1_HASH_BITS);
+        const offset = index >>> 2;
+        const shift = (index & 3) * 2;
+        const value = Math.max(0, depth - maximum + 2);
+        if ((distance[offset] >>> shift & 3) > value) distance[offset] = distance[offset] & ~(3 << shift) | value << shift;
+        if (depth === maximum) continue;
+        let bucket = hash & (seen.length - 1);
+        while (seen[bucket] !== 0 && seen[bucket] !== next + 1) bucket = (bucket + 1) & (seen.length - 1);
+        if (seen[bucket] !== 0) continue;
+        seen[bucket] = next + 1;
+        if (tail === queue.length) {
+          const larger = new Uint32Array(queue.length * 2);
+          larger.set(queue);
+          queue = larger;
+        }
+        queue[tail++] = next;
+      }
+    }
+  }
+  return distance;
+}
+
 const phase1 = buildPhase1Tables();
 const phase1PruneTwist = buildPrune(phase1.twistMoves, 2187, 18, 0);
 const phase1PruneFlip = buildPrune(phase1.flipMoves, 2048, 18, 0);
 const phase1PruneSlice = buildPrune(phase1.sliceMoves, 495, 18, SLICE_SOLVED);
+const phase1PruneTwistSlice = buildPhase1Prune(phase1.twistMoves, 2187);
+const phase1PruneFlipSlice = buildPhase1Prune(phase1.flipMoves, 2048);
+const phase1PruneTwistFlip = buildPhase1Prune(phase1.twistMoves, 2187, phase1.flipMoves, 2048, 0);
+const phase1PruneHash = buildPhase1HashPrune();
 const phase2 = buildPhase2Tables();
+const phase2PruneCorner = buildPrune(phase2.cpMoves, 40320, 10, 0);
 const phase2PruneCp = buildCombinedPrune(phase2.cpMoves, phase2.sliceMoves, 40320);
 const phase2PruneUd = buildCombinedPrune(phase2.udMoves, phase2.sliceMoves, 40320);
 
@@ -469,20 +559,33 @@ function phase2Coordinates(cube: Cube) {
 }
 
 const PHASE2_FACES = [0, 0, 0, 3, 3, 3, 1, 4, 2, 5];
+const PHASE1_ORDER = [0, 1, 2, 3, 4, 5];
+const POWER_ORDER = [0, 1, 2];
 
-function solveBounded(cube: Cube, upperBound: number, limits: { phase1: number; phase2: number }) {
+function solveBounded(cube: Cube, upperBound: number, budget: { phase1: number; phase2: number }, shares = 1) {
   const initial = phase1Coordinates(cube);
+  const edgeStack = Array.from({ length: 24 }, () => new Uint8Array(12));
+  edgeStack[0].set(cube.ep);
+  let validEdges = 0;
   const path: number[] = [];
   const counters = { phase1: 0, phase2: 0 };
+  const limits = { phase1: Math.floor(budget.phase1 / shares), phase2: Math.floor(budget.phase2 / shares) };
+  let best: number[] | null = null;
+  let bestLength = upperBound + 1;
+  const shortenBudget = () => {
+    const cap = bestLength <= 17 ? 1000 : bestLength <= 18 ? 600000 : limits.phase1;
+    limits.phase1 = Math.min(limits.phase1, counters.phase1 + cap);
+  };
+  shortenBudget();
   const phase2Search = (corner: number, edge: number, slice: number, depth: number, lastFace: number): boolean => {
+    if (counters.phase2 >= limits.phase2) return false;
     counters.phase2++;
-    if (counters.phase2 > limits.phase2) return false;
     if (corner === 0 && edge === 0 && slice === 0) return true;
     if (depth === 0) return false;
     if (Math.max(phase2PruneCp[corner * 24 + slice], phase2PruneUd[edge * 24 + slice]) > depth) return false;
     for (let move = 0; move < 10; move++) {
       const face = PHASE2_FACES[move];
-      if (face === lastFace) continue;
+      if (face === lastFace || face === lastFace - 3) continue;
       path.push(phase2.moveList[move]);
       if (phase2Search(phase2.cpMoves[corner * 10 + move], phase2.udMoves[edge * 10 + move], phase2.sliceMoves[slice * 10 + move], depth - 1, face)) return true;
       path.pop();
@@ -490,45 +593,83 @@ function solveBounded(cube: Cube, upperBound: number, limits: { phase1: number; 
     }
     return false;
   };
-  const tryPhase2 = (phase1Depth: number) => {
-    const current = cube.clone().apply(path);
-    const [corner, edge, middle] = phase2Coordinates(current);
+  const tryPhase2 = (phase1Depth: number, lastFace: number, corner: number) => {
+    if (phase1Depth + phase2PruneCorner[corner] >= bestLength) return;
+    for (; validEdges < phase1Depth; validEdges++) {
+      const effect = MOVES[path[validEdges]].ep;
+      const current = edgeStack[validEdges];
+      const next = edgeStack[validEdges + 1];
+      for (let position = 0; position < 12; position++) next[position] = current[effect[position]];
+    }
+    const edges = edgeStack[phase1Depth];
+    const edge = permutationRank(edges.subarray(0, 8));
+    const middle = permutationRank(edges.subarray(8));
     const minimum = Math.max(phase2PruneCp[corner * 24 + middle], phase2PruneUd[edge * 24 + middle]);
-    const maximum = upperBound - phase1Depth;
+    if (phase1Depth + minimum >= bestLength) return;
+    const maximum = bestLength - 1 - phase1Depth;
     for (let depth = minimum; depth <= maximum; depth++) {
-      const before = path.length;
-      if (phase2Search(corner, edge, middle, depth, -1)) return true;
-      path.length = before;
+      if (phase2Search(corner, edge, middle, depth, lastFace)) {
+        best = path.slice();
+        bestLength = best.length;
+        shortenBudget();
+        path.length = phase1Depth;
+        return;
+      }
+      path.length = phase1Depth;
       if (counters.phase2 >= limits.phase2) break;
     }
-    return false;
   };
-  const minimum = Math.max(phase1PruneTwist[initial[0]], phase1PruneFlip[initial[1]], phase1PruneSlice[initial[2]]);
-  for (let phase1Depth = minimum; phase1Depth <= Math.min(12, upperBound); phase1Depth++) {
-    const search = (twist: number, flip: number, slice: number, depth: number, lastFace: number): boolean => {
+  const minimum = Math.max(phase1PruneTwistSlice[initial[0] * 495 + initial[2]], phase1PruneFlipSlice[initial[1] * 495 + initial[2]], phase1PruneTwistFlip[initial[0] * 2048 + initial[1]]);
+  for (let phase1Depth = minimum; phase1Depth <= 14 && phase1Depth < bestLength; phase1Depth++) {
+    const search = (twist: number, flip: number, slice: number, corner: number, depth: number, lastFace: number): void => {
+      if (counters.phase1 >= limits.phase1 || counters.phase2 >= limits.phase2) return;
       counters.phase1++;
-      if (counters.phase1 > limits.phase1) return false;
       const remaining = phase1Depth - depth;
-      if (Math.max(phase1PruneTwist[twist], phase1PruneFlip[flip], phase1PruneSlice[slice]) > remaining) return false;
       if (remaining === 0) {
-        if (twist === 0 && flip === 0 && slice === SLICE_SOLVED) return tryPhase2(phase1Depth);
-        return false;
+        tryPhase2(phase1Depth, lastFace, corner);
+        return;
       }
-      for (let move = 0; move < 18; move++) {
-        const face = move / 3 | 0;
-        if (face === lastFace) continue;
-        path.push(move);
-        if (search(phase1.twistMoves[twist * 18 + move], phase1.flipMoves[flip * 18 + move], phase1.sliceMoves[slice * 18 + move], depth + 1, face)) return true;
-        path.pop();
+      if (remaining < 5 && twist === 0 && flip === 0 && slice === SLICE_SOLVED) return;
+      for (let faceIndex = 0; faceIndex < 6; faceIndex++) {
+        const face = PHASE1_ORDER[faceIndex];
+        if (face === lastFace || face === lastFace - 3) continue;
+        for (let powerIndex = 0; powerIndex < 3; powerIndex++) {
+          const move = face * 3 + POWER_ORDER[powerIndex];
+          const nextTwist = phase1.twistMoves[twist * 18 + move];
+          const nextSlice = phase1.sliceMoves[slice * 18 + move];
+          const twistBound = phase1PruneTwistSlice[nextTwist * 495 + nextSlice];
+          if (twistBound > remaining) break;
+          if (twistBound === remaining) continue;
+          const nextFlip = phase1.flipMoves[flip * 18 + move];
+          const flipBound = phase1PruneFlipSlice[nextFlip * 495 + nextSlice];
+          if (flipBound > remaining) break;
+          if (flipBound === remaining) continue;
+          const jointBound = phase1PruneTwistFlip[nextTwist * 2048 + nextFlip];
+          if (jointBound > remaining) break;
+          if (jointBound === remaining) continue;
+          if (remaining <= PHASE1_HASH_DEPTH + 1) {
+            const hash = phase1Hash(nextTwist, nextFlip, nextSlice);
+            const hashBound = phase1PruneHash[hash >>> 2] >>> ((hash & 3) * 2) & 3;
+            if (hashBound > 0 && hashBound + PHASE1_HASH_DEPTH - 2 > remaining) break;
+            if (hashBound > 0 && hashBound + PHASE1_HASH_DEPTH - 2 === remaining) continue;
+          }
+          const nextCorner = phase2.allCpMoves[corner * 18 + move];
+          path.push(move);
+          search(nextTwist, nextFlip, nextSlice, nextCorner, depth + 1, face);
+          path.pop();
+          if (validEdges > depth) validEdges = depth;
+          if (counters.phase1 >= limits.phase1 || counters.phase2 >= limits.phase2) break;
+        }
         if (counters.phase1 >= limits.phase1 || counters.phase2 >= limits.phase2) break;
       }
-      return false;
     };
     path.length = 0;
-    if (search(initial[0], initial[1], initial[2], 0, -1)) return { moves: path.slice(), counters };
+    search(initial[0], initial[1], initial[2], permutationRank(cube.cp), 0, -1);
     if (counters.phase1 >= limits.phase1 || counters.phase2 >= limits.phase2) break;
   }
-  return { moves: null, counters };
+  budget.phase1 -= counters.phase1;
+  budget.phase2 -= counters.phase2;
+  return { moves: best, counters };
 }
 
 function mapBack(moves: number[], faceMap: number[]) {
@@ -543,6 +684,27 @@ function invertMoves(moves: number[]) {
   return result;
 }
 
+function reduceMoves(moves: number[]) {
+  const result: number[] = [];
+  for (const move of moves) {
+    const face = move / 3 | 0;
+    let merged = false;
+    for (let index = result.length - 1; index >= 0; index--) {
+      const previousFace = result[index] / 3 | 0;
+      if (previousFace === face) {
+        const power = (result[index] % 3 + move % 3 + 2) % 4;
+        if (power === 0) result.splice(index, 1);
+        else result[index] = face * 3 + power - 1;
+        merged = true;
+        break;
+      }
+      if (previousFace % 3 !== face % 3) break;
+    }
+    if (!merged) result.push(move);
+  }
+  return result;
+}
+
 function verify(original: Cube, facelets: string, moves: number[]) {
   const cubie = original.clone().apply(moves);
   return cubie.isSolved() && applyFacelets(facelets, moves) === 'UUUUUUUUURRRRRRRRRFFFFFFFFFDDDDDDDDDLLLLLLLLLBBBBBBBBB';
@@ -553,7 +715,7 @@ Cube.prototype.apply = function (moves: number[]) {
   return this;
 };
 
-function solveCube(cube: Cube, facelets: string) {
+function makeCandidates(cube: Cube) {
   const views = [
     { permutation: null, faceMap: [0, 1, 2, 3, 4, 5] },
     { permutation: ROTATE_FB, faceMap: rotationFaceMap(ROTATE_FB) },
@@ -565,16 +727,43 @@ function solveCube(cube: Cube, facelets: string) {
     candidates.push({ cube: viewed, faceMap: view.faceMap, niss: false });
     candidates.push({ cube: inverseCube(viewed), faceMap: view.faceMap, niss: true });
   }
+  return candidates;
+}
+
+function solveCube(cube: Cube, facelets: string) {
+  const candidates = makeCandidates(cube);
   let best: number[] | null = null;
-  const budget = { phase1: 9000000, phase2: 18000000 };
-  for (const candidate of candidates) {
+  const budget = { phase1: 5400000, phase2: 18000000 };
+  const weights = [1, 5, 1, 5, 1, 5];
+  for (const [index, candidate] of candidates.entries()) {
     const bound = best === null ? 22 : best.length - 1;
     if (bound < 0) break;
-    const found = solveBounded(candidate.cube, bound, budget);
-    if (found.moves === null) continue;
-    let mapped = mapBack(found.moves, candidate.faceMap);
-    if (candidate.niss) mapped = invertMoves(mapped);
-    if (best === null || mapped.length < best.length) best = mapped;
+    const shares = weights.slice(index).reduce((sum, weight) => sum + weight, 0) / weights[index];
+    const found = solveBounded(candidate.cube, bound, budget, shares);
+    if (found.moves !== null) {
+      let mapped = mapBack(found.moves, candidate.faceMap);
+      if (candidate.niss) mapped = invertMoves(mapped);
+      if (best === null || mapped.length < best.length) best = mapped;
+    }
+  }
+  for (let preMove = 0; preMove < 18; preMove++) {
+    const allTrials = makeCandidates(cube.clone().turn(preMove));
+    const face = preMove / 3 | 0;
+    const trials = allTrials.filter((candidate) => {
+      const mappedFace = candidate.faceMap[face];
+      return candidate.niss === (preMove % 3 !== 1) && mappedFace !== 0 && mappedFace !== 3;
+    });
+    const preBudget = { phase1: 10000, phase2: 500000 };
+    for (const [index, candidate] of trials.entries()) {
+      const bound = best === null ? 21 : best.length;
+      if (bound < 0) break;
+      const found = solveBounded(candidate.cube, bound, preBudget, trials.length - index);
+      if (found.moves === null) continue;
+      let mapped = mapBack(found.moves, candidate.faceMap);
+      if (candidate.niss) mapped = invertMoves(mapped);
+      mapped = reduceMoves([preMove, ...mapped]);
+      if (best === null || mapped.length < best.length) best = mapped;
+    }
   }
   if (best !== null && verify(cube, facelets, best)) return best;
 

@@ -1,6 +1,10 @@
 # rubiks-cube-solver-01-run-20261129-entry
 
-An original, deterministic Rubik's Cube solver using runtime-generated Kociemba two-phase coordinate and pruning tables. It searches six cube views with NISS, iterative shortening, and node-counted budgets, then independently verifies every answer with both cubie and facelet replay.
+An original, deterministic Rubik's Cube solver using runtime-generated Kociemba two-phase coordinate and pruning tables. It enumerates phase-one paths in increasing depth, optimally searches phase two for each improving arrival, and retains the shortest solution found within its node budgets. The search is bounded, not a proof of global optimality.
+
+The six candidates run in the fixed order UD, UD-inverse, FB, FB-inverse, LR, LR-inverse. They share 5,400,000 phase-one nodes and 18,000,000 phase-two nodes per cube, with unused allowances flowing forward and inverse candidates weighted five times as heavily. After a solution of at most 18 moves, the phase-one improvement allowance is 600,000 additional nodes; at most 17 moves reduces that allowance to 1,000 nodes. Phase-one depth is capped at 14.
+
+Pruning combines the existing coordinates in pair tables and a runtime-generated, collision-safe two-bit distance sketch of states within seven moves of the phase-one subgroup. Eighteen single pre-move trials each share 10,000 phase-one nodes and 500,000 phase-two nodes between two complementary views. Rescue searches retain their larger 20,000,000/40,000,000 budgets and the 22-move fallback retains 4,000,000/8,000,000. Every answer is independently verified by cubie replay and facelet replay before writing; successful execution prints nothing. All budgets depend on work, never elapsed time.
 
 [![make.fun · rubiks-cube-solver-01-run-20261129](https://make.fun/badge/rubiks-cube-solver-01-run-20261129.svg)](https://make.fun/bounty/rubiks-cube-solver-01-run-20261129?utm_source=github&utm_medium=readme&utm_campaign=rubiks-cube-solver-01-run-20261129)
 [![rank](https://make.fun/badge/rubiks-cube-solver-01-run-20261129/shelbyxxx1/rubiks-cube-solver-01-run-20261129-entry/rank.svg)](https://make.fun/bounty/rubiks-cube-solver-01-run-20261129/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=rubiks-cube-solver-01-run-20261129)
